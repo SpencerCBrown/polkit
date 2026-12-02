@@ -29,6 +29,11 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <syslog.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <security/pam_appl.h>
 
 #include <polkit/polkit.h>
@@ -81,6 +86,157 @@ send_to_helper (const gchar *str1,
   g_free (tmp2);
 }
 
+/*
+ * Parallel fingerprint + password authentication.
+ *
+ * A PAM transaction is strictly sequential, so a stack with pam_fprintd before pam_unix makes
+ * the agent's password field useless until the fingerprint step gives up. Instead, when the
+ * "polkit-1-fingerprint" service exists, run two transactions in child processes:
+ *   - "polkit-1" (password) talks to the agent normally and owns stdin;
+ *   - "polkit-1-fingerprint" may only send messages (stdin is /dev/null, prompts are refused).
+ * The first child to authenticate wins and the other is killed. A failed password attempt
+ * fails the whole authentication (as before); a failed fingerprint leaves the password usable.
+ * Only the parent talks to polkitd, exactly as the unpatched helper does.
+ */
+#define PAM_FINGERPRINT_CONF "/etc/pam.d/polkit-1-fingerprint"
+
+/* 0 authenticated, 2 authentication failed, 1 other error */
+static int
+authenticate (const char *service, const char *user_to_auth, gboolean interactive)
+{
+  struct pam_conv conv = { conversation_function, GINT_TO_POINTER (interactive) };
+  pam_handle_t *pam_h = NULL;
+  const void *authed_user;
+  int rc, ret = 1;
+
+  rc = pam_start (service, user_to_auth, &conv, &pam_h);
+  if (rc != PAM_SUCCESS)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: pam_start(%s) failed: %s\n", service, pam_strerror (pam_h, rc));
+      goto out;
+    }
+  rc = pam_set_item (pam_h, PAM_RUSER, user_to_auth);
+  if (rc != PAM_SUCCESS)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: pam_set_item failed: %s\n", pam_strerror (pam_h, rc));
+      goto out;
+    }
+  rc = pam_authenticate (pam_h, 0);
+  if (rc != PAM_SUCCESS)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: pam_authenticate(%s) failed: %s\n", service, pam_strerror (pam_h, rc));
+      /* if run via systemd socket, failed authentication won't taint the system using SuccessExitStatus=2*/
+      ret = 2;
+      goto out;
+    }
+  rc = pam_acct_mgmt (pam_h, 0);
+  if (rc != PAM_SUCCESS)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: pam_acct_mgmt failed: %s\n", pam_strerror (pam_h, rc));
+      goto out;
+    }
+  rc = pam_get_item (pam_h, PAM_USER, &authed_user);
+  if (rc != PAM_SUCCESS)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: pam_get_item failed: %s\n", pam_strerror (pam_h, rc));
+      goto out;
+    }
+  if (strcmp (authed_user, user_to_auth) != 0)
+    {
+      fprintf (stderr, "polkit-agent-helper-1: Tried to auth user '%s' but we got auth for user '%s' instead",
+               user_to_auth, (const char *) authed_user);
+      goto out;
+    }
+  ret = 0;
+out:
+  if (pam_h != NULL)
+    pam_end (pam_h, rc);
+  return ret;
+}
+
+static pid_t
+spawn_authenticate (const char *service, const char *user_to_auth, gboolean interactive)
+{
+  pid_t parent = getpid ();
+  pid_t pid;
+
+  fflush (stdout);
+  fflush (stderr);
+  pid = fork ();
+  if (pid != 0)
+    return pid;
+
+  /* child: die with the parent (the agent kills the helper on cancel) */
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid () != parent)
+    _exit (1);
+  if (!interactive)
+    {
+      int fd = open ("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (fd < 0 || dup2 (fd, STDIN_FILENO) < 0)
+        _exit (1);
+      close (fd);
+    }
+  _exit (authenticate (service, user_to_auth, interactive));
+}
+
+static int
+exit_code (int status)
+{
+  return WIFEXITED (status) ? WEXITSTATUS (status) : 1;
+}
+
+static void
+stop_child (pid_t pid)
+{
+  if (pid <= 0)
+    return;
+  kill (pid, SIGKILL);
+  while (waitpid (pid, NULL, 0) < 0 && errno == EINTR)
+    ;
+}
+
+static int
+authenticate_parallel (const char *user_to_auth)
+{
+  pid_t pw, fp;
+  int status;
+
+  pw = spawn_authenticate ("polkit-1", user_to_auth, TRUE);
+  if (pw < 0)
+    return 1;
+  fp = spawn_authenticate ("polkit-1-fingerprint", user_to_auth, FALSE);
+  if (fp < 0)
+    fp = 0;                     /* no fingerprint child: just the password */
+
+  for (;;)
+    {
+      pid_t done = waitpid (-1, &status, 0);
+      if (done < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          stop_child (pw);
+          stop_child (fp);
+          return 1;
+        }
+      if (done == fp)
+        {
+          fp = 0;
+          if (exit_code (status) == 0)
+            {
+              stop_child (pw);
+              return 0;
+            }
+          /* fingerprint gave up (no match, no prints, no reader): keep waiting for the password */
+        }
+      else if (done == pw)
+        {
+          stop_child (fp);
+          return exit_code (status);
+        }
+    }
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -91,9 +247,7 @@ main (int argc, char *argv[])
   const char *user_to_auth;
   char *user_to_auth_free = NULL;
   char *cookie = NULL;
-  struct pam_conv pam_conversation;
   pam_handle_t *pam_h;
-  const void *authed_user;
 
   rc = 0;
   pam_h = NULL;
@@ -211,74 +365,20 @@ main (int argc, char *argv[])
   fprintf (stderr, "polkit-agent-helper-1: user to auth is '%s'.\n", user_to_auth);
 #endif /* PAH_DEBUG */
 
-  pam_conversation.conv        = conversation_function;
-  pam_conversation.appdata_ptr = NULL;
-
-  /* start the pam stack */
-  rc = pam_start ("polkit-1",
-                  user_to_auth,
-                  &pam_conversation,
-                  &pam_h);
-  if (rc != PAM_SUCCESS)
+  if (access (PAM_FINGERPRINT_CONF, F_OK) == 0)
     {
-      fprintf (stderr, "polkit-agent-helper-1: pam_start failed: %s\n", pam_strerror (pam_h, rc));
-      goto error;
+      /* run the password stack and the fingerprint stack side by side; first success wins */
+      errval = authenticate_parallel (user_to_auth);
+      if (errval != 0)
+        goto error;
     }
-
-  /* set the requesting user */
-  rc = pam_set_item (pam_h, PAM_RUSER, user_to_auth);
-  if (rc != PAM_SUCCESS)
+  else
     {
-      fprintf (stderr, "polkit-agent-helper-1: pam_set_item failed: %s\n", pam_strerror (pam_h, rc));
-      goto error;
+      errval = authenticate ("polkit-1", user_to_auth, TRUE);
+      if (errval != 0)
+        goto error;
     }
-
-  /* is user really user? */
-  rc = pam_authenticate (pam_h, 0);
-  if (rc != PAM_SUCCESS)
-    {
-      const char *err;
-      err = pam_strerror (pam_h, rc);
-      fprintf (stderr, "polkit-agent-helper-1: pam_authenticate failed: %s\n", err);
-
-      /* if run via systemd socket, failed authentication won't taint the system using SuccessExitStatus=2*/
-      errval = 2;
-      goto error;
-    }
-
-  /* permitted access? */
-  rc = pam_acct_mgmt (pam_h, 0);
-  if (rc != PAM_SUCCESS)
-    {
-      const char *err;
-      err = pam_strerror (pam_h, rc);
-      fprintf (stderr, "polkit-agent-helper-1: pam_acct_mgmt failed: %s\n", err);
-      goto error;
-    }
-
-  /* did we auth the right user? */
-  rc = pam_get_item (pam_h, PAM_USER, &authed_user);
-  if (rc != PAM_SUCCESS)
-    {
-      const char *err;
-      err = pam_strerror (pam_h, rc);
-      fprintf (stderr, "polkit-agent-helper-1: pam_get_item failed: %s\n", err);
-      goto error;
-    }
-
-  if (strcmp (authed_user, user_to_auth) != 0)
-    {
-      fprintf (stderr, "polkit-agent-helper-1: Tried to auth user '%s' but we got auth for user '%s' instead",
-               user_to_auth, (const char *) authed_user);
-      goto error;
-    }
-
-#ifdef PAH_DEBUG
-  fprintf (stderr, "polkit-agent-helper-1: successfully authenticated user '%s'.\n", user_to_auth);
-#endif /* PAH_DEBUG */
-
-  pam_end (pam_h, rc);
-  pam_h = NULL;
+  errval = 1;
 
 #ifdef PAH_DEBUG
   fprintf (stderr, "polkit-agent-helper-1: sending D-Bus message to PolicyKit daemon\n");
@@ -329,7 +429,8 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
   char buf[PAM_MAX_RESP_SIZE];
   int i;
 
-  (void)data;
+  gboolean interactive = GPOINTER_TO_INT (data);
+
   if (n <= 0 || n > PAM_MAX_NUM_MSG)
     return PAM_CONV_ERR;
 
@@ -344,10 +445,14 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
         {
 
         case PAM_PROMPT_ECHO_OFF:
+          if (!interactive)
+            goto error;         /* the fingerprint stack must never ask for input */
           send_to_helper ("PAM_PROMPT_ECHO_OFF", msg[i]->msg);
           goto conv1;
 
         case PAM_PROMPT_ECHO_ON:
+          if (!interactive)
+            goto error;
           send_to_helper ("PAM_PROMPT_ECHO_ON", msg[i]->msg);
 
         conv1:
